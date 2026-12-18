@@ -45,6 +45,16 @@
   th,td{text-align:left;padding:6px 4px;border-top:1px solid var(--line)}
   th{color:var(--muted);font-weight:600}
   .scroll{overflow-x:auto}
+  .ctrl{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
+  .btn{border:1px solid var(--accent);background:var(--accent);color:#fff;padding:7px 12px;border-radius:8px;font-size:13px;cursor:pointer}
+  .btn.ghost{background:transparent;color:var(--accent)}
+  .btn:disabled{opacity:.55;cursor:default}
+  .custom{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-top:8px}
+  .custom[hidden]{display:none}
+  .custom label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:2px}
+  .custom input{font:inherit;font-size:13px;padding:5px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}
+  .status{font-size:12.5px;color:var(--muted)}
+  .status.bad{color:var(--bad)}.status.good{color:var(--good)}
   footer{color:var(--muted);font-size:12px;text-align:center;padding:10px 0 30px}
 </style>
 </head>
@@ -53,6 +63,16 @@
   <h1>Koya Talent Operations</h1>
   <div class="sub" id="meta">Loading…</div>
   <div class="tabs" id="tabs"></div>
+  <div class="ctrl">
+    <button class="btn" id="btnRefresh">&#8635; Refresh</button>
+    <button class="btn ghost" id="btnCustom">Custom range</button>
+    <span class="status" id="status"></span>
+  </div>
+  <div class="custom" id="customBox" hidden>
+    <label>From <input type="date" id="cFrom"></label>
+    <label>To <input type="date" id="cTo"></label>
+    <button class="btn" id="btnRun">Run for this range</button>
+  </div>
 </header>
 <main id="app"></main>
 <footer id="foot"></footer>
@@ -63,13 +83,17 @@ const SUPABASE_URL = "https://kesqljukcahsuefrkyct.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_BtwDn6Z_g15PqYAQ3iHkbg_NvD_QUhR";
 /* ========================================================================================== */
 
+/* n8n trigger: the workflow's PRODUCTION webhook URL (not the test URL). */
+const N8N_WEBHOOK_URL = "https://cohort4podb.app.n8n.cloud/webhook-test/141255ae-24b6-432d-90e1-c36427d15634";
+const N8N_TOKEN = ""; // optional shared secret, sent as the x-dashboard-token header
+
 const H = { apikey: SUPABASE_ANON_KEY, Authorization: "Bearer " + SUPABASE_ANON_KEY };
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 const fmt = (v, d = 0) => v === null || v === undefined ? "n/a" : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
 const pctf = v => v === null || v === undefined ? "n/a" : fmt(v, 1) + "%";
 const LOWER_BETTER = new Set(["cost_per_lead","late_completed_projects","average_delay_days","budget_variance","over_budget_projects","exits","attrition_rate_pct","time_to_hire_days","offer_acceptance_days"]);
 
-let reports = [], warnings = [], current = null;
+let reports = [], warningsByRef = {}, current = null, busy = false;
 
 async function get(path) {
   const r = await fetch(SUPABASE_URL + "/rest/v1/" + path, { headers: H });
@@ -77,18 +101,29 @@ async function get(path) {
   return r.json();
 }
 
+async function load() {
+  const all = await get("period_reports?select=*&order=calculated_at.desc");
+  if (!all.length) throw new Error("period_reports is empty. Run the n8n workflow first.");
+  const ref = all.reduce((m, r) => r.reference_date > m ? r.reference_date : m, "");
+  const seen = new Set();
+  reports = all.filter(r => r.reference_date === ref && !seen.has(r.period_key) && seen.add(r.period_key));
+  /* newest custom-range run, even if it was run on an earlier reference date */
+  const custom = all.find(r => r.period_key.startsWith("custom"));
+  if (custom && !seen.has(custom.period_key)) reports.push(custom);
+  const order = { last_30: 1, last_90: 2, ytd: 3 };
+  reports.sort((a, b) => (order[a.period_key] || 9) - (order[b.period_key] || 9));
+  warningsByRef = {};
+  await Promise.all([...new Set(reports.map(r => r.reference_date))].map(async d => {
+    try { warningsByRef[d] = await get("data_quality_warnings?select=*&reference_date=eq." + encodeURIComponent(d)); }
+    catch (e) { warningsByRef[d] = []; }
+  }));
+  if (!reports.some(r => r.period_key === current)) current = reports[0].period_key;
+}
+
 async function init() {
   try {
     if (SUPABASE_ANON_KEY.startsWith("PASTE")) throw new Error("Add your Supabase anon key at the top of index.html.");
-    const all = await get("period_reports?select=*&order=calculated_at.desc");
-    if (!all.length) throw new Error("period_reports is empty. Run the n8n workflow first.");
-    const ref = all.reduce((m, r) => r.reference_date > m ? r.reference_date : m, "");
-    const seen = new Set();
-    reports = all.filter(r => r.reference_date === ref && !seen.has(r.period_key) && seen.add(r.period_key));
-    const order = { last_30: 1, last_90: 2, ytd: 3 };
-    reports.sort((a, b) => (order[a.period_key] || 9) - (order[b.period_key] || 9));
-    try { warnings = await get("data_quality_warnings?select=*&reference_date=eq." + ref); } catch (e) { warnings = []; }
-    current = reports[0].period_key;
+    await load();
     drawTabs(); draw();
   } catch (e) {
     document.getElementById("meta").textContent = "Could not load data";
@@ -123,6 +158,7 @@ function bars(obj, unit = "") {
 
 function draw() {
   const r = reports.find(x => x.period_key === current);
+  const warnings = warningsByRef[r.reference_date] || [];
   const m = r.metrics, c = r.changes || {}, s = m.sales, d = m.delivery, p = m.people;
   const ins = r.insights;
   document.getElementById("meta").innerHTML =
@@ -210,6 +246,68 @@ function draw() {
 
   document.getElementById("app").innerHTML = html;
 }
+
+/* ====== Refresh / custom range: trigger n8n, then poll Supabase for the new results ====== */
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const iso = d => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+
+function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || ""; s.className = "status " + (cls || ""); }
+function setBusy(b) { busy = b; ["btnRefresh", "btnCustom", "btnRun"].forEach(id => $(id).disabled = b); }
+
+async function trigger(payload) {
+  if (busy) return;
+  if (!N8N_WEBHOOK_URL || N8N_WEBHOOK_URL.startsWith("PASTE")) { setStatus("Set N8N_WEBHOOK_URL at the top of the page first.", "bad"); return; }
+  setBusy(true);
+  try {
+    setStatus("Starting workflow…");
+    /* remember the newest result now, so we can tell when a newer one lands (avoids clock-skew issues) */
+    const base = await get("period_reports?select=calculated_at&order=calculated_at.desc&limit=1");
+    const baseline = base[0] ? base[0].calculated_at : "1970-01-01T00:00:00Z";
+
+    const headers = { "Content-Type": "application/json" };
+    if (N8N_TOKEN) headers["x-dashboard-token"] = N8N_TOKEN;
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 20000);
+    try {
+      const resp = await fetch(N8N_WEBHOOK_URL, { method: "POST", headers, body: JSON.stringify(payload), signal: ctl.signal });
+      if (!resp.ok) throw new Error("Workflow trigger failed: " + resp.status);
+    } catch (e) {
+      if (e.name !== "AbortError") throw e; /* slow response: assume it started and keep polling */
+    } finally { clearTimeout(to); }
+
+    const custom = payload.mode === "custom";
+    const expected = custom ? 1 : Math.max(1, reports.filter(r => !r.period_key.startsWith("custom")).length);
+    const t0 = Date.now();
+    let done = false;
+    while (Date.now() - t0 < 240000) {
+      setStatus("Workflow running… " + Math.round((Date.now() - t0) / 1000) + "s");
+      await sleep(4000);
+      const rows = await get("period_reports?select=period_key&calculated_at=gt." + encodeURIComponent(baseline));
+      const keys = new Set(rows.map(x => x.period_key));
+      done = custom ? [...keys].some(k => k.startsWith("custom")) : keys.size >= expected;
+      if (done) break;
+    }
+    setStatus("Loading results…");
+    await load();
+    if (custom) { const c = reports.find(r => r.period_key.startsWith("custom")); if (c) current = c.period_key; }
+    drawTabs(); draw();
+    setStatus(done ? "Updated " + new Date().toLocaleTimeString() : "Timed out waiting for the workflow; it may still be running. Refresh again in a minute.", done ? "good" : "bad");
+  } catch (e) {
+    setStatus(e.message, "bad");
+  } finally { setBusy(false); }
+}
+
+$("btnRefresh").onclick = () => trigger({ mode: "default", source: "dashboard", reference_date: iso(new Date()) });
+$("btnCustom").onclick = () => { const b = $("customBox"); b.hidden = !b.hidden; };
+$("cFrom").max = $("cTo").max = iso(new Date());
+$("btnRun").onclick = () => {
+  const a = $("cFrom").value, b = $("cTo").value;
+  if (!a || !b) return setStatus("Pick both a start and an end date.", "bad");
+  if (a > b) return setStatus("Start date must be on or before the end date.", "bad");
+  if (b > iso(new Date())) return setStatus("End date can't be in the future.", "bad");
+  trigger({ mode: "custom", period_key: "custom", start_date: a, end_date: b, source: "dashboard", reference_date: iso(new Date()) });
+};
+
 init();
 </script>
 </body>
