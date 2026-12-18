@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Koya Talent Ops Dashboard</title>
+<style>
+  :root{--bg:#f5f6f8;--card:#fff;--text:#1b1f27;--muted:#6b7280;--line:#e5e7eb;--accent:#2f5bea;--good:#15803d;--bad:#b91c1c;--warn:#b45309}
+  @media(prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181d27;--text:#e8eaf0;--muted:#98a1b3;--line:#2a3140;--accent:#7b9bff;--good:#4ade80;--bad:#f87171;--warn:#fbbf24}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  header{padding:16px;position:sticky;top:0;background:var(--bg);z-index:5;border-bottom:1px solid var(--line)}
+  h1{font-size:18px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12.5px}
+  .tabs{display:flex;gap:8px;overflow-x:auto;margin-top:10px;padding-bottom:2px}
+  .tab{border:1px solid var(--line);background:var(--card);color:var(--text);padding:8px 12px;border-radius:999px;font-size:13px;white-space:nowrap;cursor:pointer}
+  .tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  main{padding:14px;max-width:960px;margin:0 auto}
+  section{margin-bottom:22px}
+  h2{font-size:15px;margin:0 0 10px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+  h3{font-size:14px;margin:14px 0 6px}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+  @media(min-width:640px){.grid{grid-template-columns:repeat(4,1fr)}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+  .kpi .l{font-size:12px;color:var(--muted)}
+  .kpi .v{font-size:21px;font-weight:650;margin-top:2px}
+  .kpi .d{font-size:12px;margin-top:2px;color:var(--muted)}
+  .good{color:var(--good)}.bad{color:var(--bad)}
+  .bar{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:13px}
+  .bar .n{width:96px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bar .t{flex:1;background:var(--line);border-radius:6px;height:10px;overflow:hidden}
+  .bar .t i{display:block;height:100%;background:var(--accent)}
+  .bar .x{width:70px;text-align:right;flex:none;color:var(--muted)}
+  .pill{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;text-transform:uppercase}
+  .high{background:#fee2e2;color:#991b1b}.medium{background:#fef3c7;color:#92400e}.low{background:#e0e7ff;color:#3730a3}
+  .item{padding:10px 0;border-top:1px solid var(--line)}
+  .item:first-child{border-top:0}
+  .item p{margin:4px 0 0;font-size:13.5px}
+  .ev{color:var(--muted);font-size:12.5px}
+  ul{margin:0;padding-left:18px}
+  li{margin:4px 0;font-size:13.5px}
+  .banner{background:#fef3c7;color:#92400e;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px}
+  .err{background:#fee2e2;color:#991b1b;border-radius:10px;padding:12px;font-size:13px}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:6px 4px;border-top:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600}
+  .scroll{overflow-x:auto}
+  footer{color:var(--muted);font-size:12px;text-align:center;padding:10px 0 30px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Koya Talent Operations</h1>
+  <div class="sub" id="meta">Loading…</div>
+  <div class="tabs" id="tabs"></div>
+</header>
+<main id="app"></main>
+<footer id="foot"></footer>
+
+<script>
+/* ====== CONFIG: only the anon (public) key belongs here. Never the service_role key. ====== */
+const SUPABASE_URL = "https://kesqljukcahsuefrkyct.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_BtwDn6Z_g15PqYAQ3iHkbg_NvD_QUhR";
+/* ========================================================================================== */
+
+const H = { apikey: SUPABASE_ANON_KEY, Authorization: "Bearer " + SUPABASE_ANON_KEY };
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const fmt = (v, d = 0) => v === null || v === undefined ? "n/a" : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
+const pctf = v => v === null || v === undefined ? "n/a" : fmt(v, 1) + "%";
+const LOWER_BETTER = new Set(["cost_per_lead","late_completed_projects","average_delay_days","budget_variance","over_budget_projects","exits","attrition_rate_pct","time_to_hire_days","offer_acceptance_days"]);
+
+let reports = [], warnings = [], current = null;
+
+async function get(path) {
+  const r = await fetch(SUPABASE_URL + "/rest/v1/" + path, { headers: H });
+  if (!r.ok) throw new Error(path.split("?")[0] + ": " + r.status + " " + (await r.text()).slice(0, 200));
+  return r.json();
+}
+
+async function init() {
+  try {
+    if (SUPABASE_ANON_KEY.startsWith("PASTE")) throw new Error("Add your Supabase anon key at the top of index.html.");
+    const all = await get("period_reports?select=*&order=calculated_at.desc");
+    if (!all.length) throw new Error("period_reports is empty. Run the n8n workflow first.");
+    const ref = all.reduce((m, r) => r.reference_date > m ? r.reference_date : m, "");
+    const seen = new Set();
+    reports = all.filter(r => r.reference_date === ref && !seen.has(r.period_key) && seen.add(r.period_key));
+    const order = { last_30: 1, last_90: 2, ytd: 3 };
+    reports.sort((a, b) => (order[a.period_key] || 9) - (order[b.period_key] || 9));
+    try { warnings = await get("data_quality_warnings?select=*&reference_date=eq." + ref); } catch (e) { warnings = []; }
+    current = reports[0].period_key;
+    drawTabs(); draw();
+  } catch (e) {
+    document.getElementById("meta").textContent = "Could not load data";
+    document.getElementById("app").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
+  }
+}
+
+function drawTabs() {
+  const t = document.getElementById("tabs");
+  t.innerHTML = reports.map(r => `<button class="tab ${r.period_key === current ? "on" : ""}" data-k="${esc(r.period_key)}">${esc(r.period_label)}</button>`).join("");
+  t.querySelectorAll(".tab").forEach(b => b.onclick = () => { current = b.dataset.k; drawTabs(); draw(); window.scrollTo(0, 0); });
+}
+
+function kpi(label, key, val, change, formatter) {
+  let d = "";
+  if (change && change.direction && change.direction !== "unavailable") {
+    const arrow = change.direction === "up" ? "▲" : change.direction === "down" ? "▼" : "•";
+    let cls = "";
+    if (change.direction !== "unchanged" && LOWER_BETTER.has(key)) cls = change.direction === "up" ? "bad" : "good";
+    else if (change.direction !== "unchanged" && key !== "marketing_spend") cls = change.direction === "up" ? "good" : "bad";
+    d = `<div class="d ${cls}">${arrow} vs ${fmt(change.previous, 1)}</div>`;
+  }
+  return `<div class="card kpi"><div class="l">${esc(label)}</div><div class="v">${formatter ? formatter(val) : fmt(val, 1)}</div>${d}</div>`;
+}
+
+function bars(obj, unit = "") {
+  const rows = Object.entries(obj || {}).sort((a, b) => b[1] - a[1]);
+  if (!rows.length) return '<div class="ev">No data for this period.</div>';
+  const max = Math.max(...rows.map(r => r[1]), 1);
+  return rows.map(([n, v]) => `<div class="bar"><div class="n">${esc(n)}</div><div class="t"><i style="width:${(v / max) * 100}%"></i></div><div class="x">${fmt(v, 0)}${unit}</div></div>`).join("");
+}
+
+function draw() {
+  const r = reports.find(x => x.period_key === current);
+  const m = r.metrics, c = r.changes || {}, s = m.sales, d = m.delivery, p = m.people;
+  const ins = r.insights;
+  document.getElementById("meta").innerHTML =
+    `${esc(r.period_label)}: ${esc(r.start_date)} to ${esc(r.end_date)} · compared with ${esc(r.previous_start)} to ${esc(r.previous_end)}`;
+  document.getElementById("foot").textContent = "Reference date " + r.reference_date + " · last run " + new Date(r.calculated_at).toLocaleString();
+
+  const load = d.delivery_load_by_team || {};
+  const loadRows = Object.entries(load).map(([t, v]) => `<tr><td>${esc(t)}</td><td>${v.active || 0}</td><td>${v.completed || 0}</td><td>${(d.blocked_by_team || {})[t] || 0}</td></tr>`).join("");
+
+  let html = "";
+
+  /* AI */
+  html += "<section><h2>AI insights</h2>";
+  if (!ins) {
+    html += `<div class="banner">AI insights failed for this period: ${esc(r.insights_error || "unknown error")}. Re-run the workflow.</div>`;
+  } else {
+    html += `<div class="card"><p style="margin:0">${esc(ins.executive_summary)}</p></div>`;
+    const di = ins.department_insights;
+    if (di) html += `<div class="card" style="margin-top:10px">` +
+      [["Sales", di.sales], ["Project delivery", di.project_delivery], ["People Ops", di.people_ops]]
+        .map(([n, t]) => `<h3 style="margin-top:0">${n}</h3><p style="margin:0 0 10px;font-size:13.5px">${esc(t)}</p>`).join("") + `</div>`;
+    html += `<h3>Risks and anomalies</h3><div class="card">` +
+      ((ins.risks_and_anomalies || []).length
+        ? ins.risks_and_anomalies.map(x => `<div class="item"><span class="pill ${esc(x.severity)}">${esc(x.severity)}</span> <span class="ev">${esc(x.area)}</span><p>${esc(x.finding)}</p><div class="ev">${esc(x.evidence)}</div></div>`).join("")
+        : '<div class="ev">No meaningful risks or anomalies in this period.</div>') + `</div>`;
+    html += `<h3>Recommended actions</h3><div class="card">` +
+      ((ins.recommended_actions || []).length
+        ? ins.recommended_actions.map(x => `<div class="item"><span class="pill ${esc(x.priority)}">${esc(x.priority)}</span> <span class="ev">${esc(x.area)}</span><p>${esc(x.action)}</p><div class="ev">${esc(x.reason)}</div></div>`).join("")
+        : '<div class="ev">No actions recommended.</div>') + `</div>`;
+  }
+  html += "</section>";
+
+  /* Sales */
+  html += `<section><h2>Sales</h2><div class="grid">
+    ${kpi("Total leads", "total_leads", s.total_leads, c.sales?.total_leads, v => fmt(v))}
+    ${kpi("Closed won", "closed_won", s.closed_won, null, v => fmt(v))}
+    ${kpi("Closed lost", "closed_lost", s.closed_lost, null, v => fmt(v))}
+    ${kpi("Win rate", "win_rate_pct", s.win_rate_pct, c.sales?.win_rate_pct, pctf)}
+    ${kpi("Revenue won", "revenue_won", s.revenue_won, c.sales?.revenue_won, v => fmt(v))}
+    ${kpi("Pipeline value", "pipeline_value", s.pipeline_value, c.sales?.pipeline_value, v => fmt(v))}
+    ${kpi("Marketing spend", "marketing_spend", s.marketing_spend, c.sales?.marketing_spend, v => fmt(v))}
+    ${kpi("Cost per lead", "cost_per_lead", s.cost_per_lead, c.sales?.cost_per_lead, v => fmt(v, 2))}
+  </div><h3>Revenue by lead source</h3><div class="card">${bars(s.revenue_by_lead_source)}</div></section>`;
+
+  /* Delivery */
+  html += `<section><h2>Project delivery</h2><div class="grid">
+    ${kpi("Active projects", "active_projects", d.active_projects, null, v => fmt(v))}
+    ${kpi("Completed", "completed_projects", d.completed_projects, c.delivery?.completed_projects, v => fmt(v))}
+    ${kpi("Blocked", "blocked_projects", d.blocked_projects, null, v => fmt(v))}
+    ${kpi("On-time rate", "on_time_completion_rate_pct", d.on_time_completion_rate_pct, c.delivery?.on_time_completion_rate_pct, pctf)}
+    ${kpi("Avg delay (days)", "average_delay_days", d.average_delay_days, c.delivery?.average_delay_days, v => fmt(v, 1))}
+    ${kpi("Budget variance", "budget_variance", d.budget_variance, c.delivery?.budget_variance, v => fmt(v))}
+    ${kpi("Over budget", "over_budget_projects", d.over_budget_projects, c.delivery?.over_budget_projects, v => fmt(v))}
+    ${kpi("Late completed", "late_completed_projects", d.late_completed_projects, c.delivery?.late_completed_projects, v => fmt(v))}
+  </div>
+  <div class="ev" style="margin-top:6px">Active and blocked counts are a current snapshot, so they have no comparison.</div>
+  <h3>Delivery load by team</h3><div class="card scroll"><table><tr><th>Team</th><th>Active</th><th>Completed</th><th>Blocked</th></tr>${loadRows || '<tr><td colspan="4" class="ev">No data</td></tr>'}</table></div></section>`;
+
+  /* People */
+  html += `<section><h2>People Ops</h2><div class="grid">
+    ${kpi("Applications", "applications", p.applications, c.people?.applications, v => fmt(v))}
+    ${kpi("Offers accepted", "offers_accepted", p.offers_accepted, c.people?.offers_accepted, v => fmt(v))}
+    ${kpi("New hires", "new_hires", p.new_hires, c.people?.new_hires, v => fmt(v))}
+    ${kpi("Exits", "exits", p.exits, c.people?.exits, v => fmt(v))}
+    ${kpi("Active headcount", "active_headcount", p.active_headcount, c.people?.active_headcount, v => fmt(v))}
+    ${kpi("Attrition rate", "attrition_rate_pct", p.attrition_rate_pct, c.people?.attrition_rate_pct, pctf)}
+    ${kpi("Time to hire (days)", "time_to_hire_days", p.time_to_hire_days, c.people?.time_to_hire_days, v => fmt(v, 1))}
+    ${kpi("Offer acceptance (days)", "offer_acceptance_days", p.offer_acceptance_days, c.people?.offer_acceptance_days, v => fmt(v, 1))}
+  </div><h3>Headcount by department</h3><div class="card">${bars(p.headcount_by_department)}</div>
+  <h3>Exits by department</h3><div class="card">${bars(p.exits_by_department)}</div></section>`;
+
+  /* Data quality */
+  const notes = r.data_quality?.notes || [];
+  const byIssue = {};
+  warnings.forEach(w => { const k = w.source + " · " + w.issue; byIssue[k] = (byIssue[k] || 0) + 1; });
+  html += `<section><h2>Data quality</h2><div class="card">
+    ${(ins?.data_quality_warnings || []).length ? "<h3 style='margin-top:0'>AI summary</h3><ul>" + ins.data_quality_warnings.map(w => `<li>${esc(w)}</li>`).join("") + "</ul>" : ""}
+    <h3 ${ins?.data_quality_warnings?.length ? "" : "style='margin-top:0'"}>Notes for this period</h3>
+    ${notes.length ? "<ul>" + notes.map(n => `<li>${esc(n)}</li>`).join("") + "</ul>" : '<div class="ev">No data quality notes.</div>'}
+    <h3>Stored warnings (${warnings.length})</h3>
+    ${warnings.length ? '<div class="scroll"><table><tr><th>Source</th><th>Record</th><th>Field</th><th>Issue</th></tr>' +
+      warnings.map(w => `<tr><td>${esc(w.source)}</td><td>${esc(w.record_id)}</td><td>${esc(w.field)}</td><td>${esc(w.issue)}</td></tr>`).join("") + "</table></div>" : '<div class="ev">None.</div>'}
+  </div></section>`;
+
+  document.getElementById("app").innerHTML = html;
+}
+init();
+</script>
+</body>
+</html>
